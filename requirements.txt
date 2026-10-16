@@ -11,3 +11,4 @@ seaborn
 imagehash
 tqdm
 scipy
+opencv-python-headless
