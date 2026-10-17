@@ -38,9 +38,8 @@ class TextureEncoder(nn.Module):
 
 
 def make_resnet_backbone(pretrained=True):
-    """ResNet-50 up to global average pooling (2048-d). Use the SAME weights as
-    the baseline (IMAGENET1K_V1 here) so the comparison is fair."""
-    weights = ResNet50_Weights.IMAGENET1K_V1 if pretrained else None
+    """ResNet-50 up to global average pooling (2048-d)."""
+    weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
     model = resnet50(weights=weights)
     model.fc = nn.Identity()
     return model

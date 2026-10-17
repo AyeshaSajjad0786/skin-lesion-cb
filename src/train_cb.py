@@ -54,7 +54,7 @@ DEFAULTS = dict(
     dropout=0.3,
     patience=5,              # early stopping on validation balanced accuracy
     amp=True,                # mixed precision (GPU only)
-    pretrained=True,         # ImageNet weights (IMAGENET1K_V1, same as baseline)
+    pretrained=True,         # ImageNet weights (IMAGENET1K_V2)
     num_workers=2,
     limit=None,              # use only N random images per split (smoke test)
     out_dir="runs",
@@ -83,12 +83,15 @@ def compute_metrics(y_true, probs):
     """TEMPORARY metrics (same definitions as the project table)."""
     y_pred = probs.argmax(1)
     cm = confusion_matrix(y_true, y_pred, labels=list(range(NUM_CLASSES)))
-    mel_support = cm[0].sum()
+    support = cm.sum(1)
+    per_class = np.divide(np.diag(cm), support, out=np.zeros(NUM_CLASSES), where=support > 0)
     return {
+        "accuracy": float((y_true == y_pred).mean()),
         "balanced_acc": float(balanced_accuracy_score(y_true, y_pred)),
         "macro_f1": float(f1_score(y_true, y_pred, average="macro", labels=list(range(NUM_CLASSES)), zero_division=0)),
         "macro_auc": _macro_auc(y_true, probs),
-        "melanoma_recall": float(cm[0, 0] / mel_support) if mel_support else float("nan"),
+        "melanoma_recall": float(per_class[0]) if support[0] else float("nan"),
+        "per_class_recall": per_class.tolist(),   # order: MEL NV BCC AK BKL DF VASC SCC
         "confusion_matrix": cm.tolist(),
     }
 
