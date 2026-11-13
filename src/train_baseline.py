@@ -1,8 +1,9 @@
 """Phase 2 (Person B): ResNet-50 baseline.
 
 - ResNet-50 (ImageNet weights), last layer -> 8 outputs, fine-tune all layers
-- Shared training recipe, class-weighted cross-entropy
+- Shared training recipe, class-weighted cross-entropy (splits/class_weights.json)
 - Best epoch chosen on validation balanced accuracy, test set evaluated once per run
+
 """
 import argparse
 
@@ -21,7 +22,6 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from torchvision.models import resnet50, ResNet50_Weights
 
-from sklearn.metrics import balanced_accuracy_score
 from config import (
     SEED, NUM_CLASSES, CLASS_NAMES,
     IMAGENET_MEAN, IMAGENET_STD, IMG_SIZE
@@ -41,6 +41,10 @@ MAX_EPOCHS = 20
 PATIENCE = 5
 BACKBONE_LR = 1e-4
 FINAL_LAYER_LR = 1e-3
+WEIGHT_DECAY = 1e-4
+WARMUP_EPOCHS = 1
+DROPOUT = 0.3                      # same as CB models
+PRETRAINED_WEIGHTS = ResNet50_Weights.IMAGENET1K_V2   # same as CB models
 NUM_WORKERS = 2
 
 
@@ -100,10 +104,12 @@ class SkinLesionDataset(Dataset):
 
 
 # Augmentation is applied to TRAINING images only.
+# RandomRotation(180) = uniform angle in [-180, 180], i.e. the same full
+# rotation range as Person C's JointAugment (0-360 degrees).
 train_transform = transforms.Compose([
     transforms.RandomHorizontalFlip(p=0.5),
     transforms.RandomVerticalFlip(p=0.5),
-    transforms.RandomRotation(degrees=15),
+    transforms.RandomRotation(degrees=180),
     transforms.ColorJitter(
         brightness=0.1,
         contrast=0.1,
@@ -121,6 +127,17 @@ eval_transform = transforms.Compose([
 ])
 
 
+# ---------- Shared loss weights ----------
+
+def load_class_weights():
+    """Weighted cross-entropy weights from splits/class_weights.json (shared rule 4)."""
+    with open(SPLIT_DIR / "class_weights.json") as f:
+        data = json.load(f)
+    if "class_names" in data and data["class_names"] != list(CLASS_NAMES):
+        raise ValueError("class order in class_weights.json differs from config.CLASS_NAMES")
+    return torch.tensor(data["weights"], dtype=torch.float32)
+
+
 # ---------- Validation ----------
 
 def run_validation(model, loader, device, criterion):
@@ -133,7 +150,7 @@ def run_validation(model, loader, device, criterion):
             images = images.to(device)
             labels = labels.to(device)
 
-            logits = model(images)
+            logits = model(images)          # fp32 (no autocast), same as CB
             loss = criterion(logits, labels)
 
             losses.append(loss.item())
@@ -163,7 +180,6 @@ def main(seed=None, max_epochs=None):
 
     # Each seed gets its own output directory.
     OUTPUT_DIR = ROOT / "outputs" / f"baseline_seed{SEED}"
-    set_seed(SEED)
 
     set_seed(SEED)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -199,8 +215,12 @@ def main(seed=None, max_epochs=None):
         "pin_memory": device.type == "cuda",
     }
 
+    # Seeded generator + drop_last: same data order logic as train_cb.py.
+    gen = torch.Generator().manual_seed(SEED)
     train_loader = DataLoader(
-        train_ds, shuffle=True, **loader_args
+        train_ds, shuffle=True,
+        drop_last=len(train_ds) > BATCH_SIZE,
+        generator=gen, **loader_args
     )
     val_loader = DataLoader(
         val_ds, shuffle=False, **loader_args
@@ -209,7 +229,7 @@ def main(seed=None, max_epochs=None):
         test_ds, shuffle=False, **loader_args
     )
 
-    # Class weights are calculated from TRAIN split only.
+    # Shared class weights (splits/class_weights.json), label-index order.
     counts = np.bincount(
         train_ds.labels, minlength=NUM_CLASSES
     )
@@ -217,21 +237,18 @@ def main(seed=None, max_epochs=None):
         raise ValueError(
             f"At least one class is missing from train.csv: {counts}"
         )
-
-    weights = len(train_ds) / (NUM_CLASSES * counts)
-    class_weights = torch.tensor(
-        weights, dtype=torch.float32, device=device
-    )
+    class_weights = load_class_weights().to(device)
 
     print("Class order:", CLASS_NAMES)
     print("Training class counts:", counts.tolist())
+    print("Class weights:", [round(float(w), 4) for w in class_weights.cpu()])
 
-    # ImageNet V1 pretrained ResNet-50; fine-tune all layers.
-    model = resnet50(
-        weights=ResNet50_Weights.IMAGENET1K_V1
-    )
-    model.fc = nn.Linear(
-        model.fc.in_features, NUM_CLASSES
+    # ImageNet V2 pretrained ResNet-50 (same as CB); fine-tune all layers.
+    # Head = Dropout(0.3) + Linear, same as the CB fusion head.
+    model = resnet50(weights=PRETRAINED_WEIGHTS)
+    model.fc = nn.Sequential(
+        nn.Dropout(DROPOUT),
+        nn.Linear(model.fc.in_features, NUM_CLASSES),
     )
     model = model.to(device)
 
@@ -251,24 +268,24 @@ def main(seed=None, max_epochs=None):
             "params": model.fc.parameters(),
             "lr": FINAL_LAYER_LR,
         },
-    ], weight_decay=1e-4)
+    ], weight_decay=WEIGHT_DECAY)
 
-    # One warm-up epoch, followed by cosine decay.
+    # One warm-up epoch, followed by cosine decay (stepped per epoch).
     warmup = torch.optim.lr_scheduler.LinearLR(
         optimizer,
         start_factor=0.1,
         end_factor=1.0,
-        total_iters=1,
+        total_iters=WARMUP_EPOCHS,
     )
     cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
-        T_max=MAX_EPOCHS - 1,
+        T_max=MAX_EPOCHS - WARMUP_EPOCHS,
         eta_min=1e-6,
     )
     scheduler = torch.optim.lr_scheduler.SequentialLR(
         optimizer,
         schedulers=[warmup, cosine],
-        milestones=[1],
+        milestones=[WARMUP_EPOCHS],
     )
 
     best_val_bal_acc = -1.0
@@ -276,7 +293,7 @@ def main(seed=None, max_epochs=None):
     epochs_without_improvement = 0
     history = []
 
-    checkpoint_path = OUTPUT_DIR / "best_model.pt"
+    checkpoint_path = OUTPUT_DIR / "best.pt"
 
     for epoch in range(1, MAX_EPOCHS + 1):
         model.train()
@@ -289,7 +306,7 @@ def main(seed=None, max_epochs=None):
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=amp_enabled):
                 logits = model(images)
-                loss = criterion(logits, labels)
+            loss = criterion(logits.float(), labels)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -353,6 +370,19 @@ def main(seed=None, max_epochs=None):
             )
             break
 
+    # Training time and peak memory are measured BEFORE test evaluation,
+    # the same way train_cb.py does it.
+    train_seconds = time.time() - start_time
+    peak_gpu_memory_mb = (
+        round(torch.cuda.max_memory_allocated() / (1024 ** 2), 2)
+        if torch.cuda.is_available() else None
+    )
+
+    peak_gpu_memory_gb = (
+        torch.cuda.max_memory_allocated() / 1e9
+        if torch.cuda.is_available() else None
+    )   # GB (1e9), same unit as train_cb.py
+
     pd.DataFrame(history).to_csv(
         OUTPUT_DIR / "training_history.csv", index=False
     )
@@ -360,7 +390,7 @@ def main(seed=None, max_epochs=None):
     print(f"\nBest epoch: {best_epoch}")
     print(f"Best validation balanced accuracy: {best_val_bal_acc:.4f}")
 
-    # Evaluate the TEST split once, after selecting the best checkpoint.
+    # Evaluate the TEST split once, after selecting the best checkpoint (fp32).
     checkpoint = torch.load(
         checkpoint_path, map_location=device, weights_only=True
     )
@@ -401,8 +431,22 @@ def main(seed=None, max_epochs=None):
         prediction_df[f"prob_{class_name}"] = probabilities[:, i]
     prediction_df.to_csv(OUTPUT_DIR / "test_predictions.csv", index=False)
 
-    with open(OUTPUT_DIR / "test_metrics.json", "w") as f:
-        json.dump(test_metrics, f, indent=2, allow_nan=False)
+    # Same nested layout as Person C's metrics.json (metrics under "test").
+    summary = {
+        "run": f"baseline_seed{SEED}",
+        "seed": SEED,
+        "best_epoch": best_epoch,
+        "best_val_balanced_accuracy": best_val_bal_acc,
+        "test": test_metrics,
+        "total_params_M": sum(p.numel() for p in model.parameters()) / 1e6,
+        "train_seconds": train_seconds,
+        "train_gpu_hours": (
+            train_seconds / 3600 if torch.cuda.is_available() else None
+        ),
+        "peak_gpu_memory_GB": peak_gpu_memory_gb,
+    }
+    with open(OUTPUT_DIR / "metrics.json", "w") as f:
+        json.dump(summary, f, indent=2, allow_nan=False)
 
     pd.DataFrame(
         test_metrics["confusion_matrix"],
@@ -443,13 +487,16 @@ def main(seed=None, max_epochs=None):
         "epochs_completed": len(history),
         "best_epoch": best_epoch,
         "best_val_balanced_accuracy": float(best_val_bal_acc),
-        "weight_decay": 1e-4,
+        "weight_decay": WEIGHT_DECAY,
+        "dropout": DROPOUT,
+        "pretrained_weights": str(PRETRAINED_WEIGHTS),
         "amp_enabled": amp_enabled,
-        "runtime_seconds": round(time.time() - start_time, 2),
-        "peak_gpu_memory_mb": (
-            round(torch.cuda.max_memory_allocated() / (1024 ** 2), 2)
-            if torch.cuda.is_available() else None
+        "train_seconds": round(train_seconds, 2),   # excludes test evaluation
+        "train_gpu_hours": (
+            round(train_seconds / 3600, 4) if torch.cuda.is_available() else None
         ),
+        "runtime_seconds": round(time.time() - start_time, 2),  # includes test evaluation
+        "peak_gpu_memory_mb": peak_gpu_memory_mb,   # measured before test evaluation
     }
     with open(OUTPUT_DIR / "training_stats.json", "w") as f:
         json.dump(training_stats, f, indent=2)

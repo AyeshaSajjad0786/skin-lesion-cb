@@ -1,7 +1,11 @@
-
 """Shared evaluation (Person B). Every model must use this file.
 
-TODO: accuracy, balanced accuracy, per-class recall, macro F1, AUC, confusion matrix.
+Computes: accuracy, balanced accuracy, per-class recall, melanoma recall,
+macro F1, macro AUC, confusion matrix.
+
+Call as: evaluate(y_true, y_pred, y_prob)
+    y_true: (N,) int labels, y_pred: (N,) int predictions (= y_prob.argmax(1)),
+    y_prob: (N, 8) softmax probabilities.
 """
 import numpy as np
 from sklearn.metrics import (
@@ -36,6 +40,8 @@ def evaluate(y_true, y_pred, y_prob=None):
         ).tolist(),
         "macro_auc": None,
     }
+    # Melanoma is class index 0 (MEL); needed for Table A.
+    results["melanoma_recall"] = results["per_class_recall"][0]
     if y_prob is not None:
         y_prob = np.asarray(y_prob)
         if y_prob.shape != (len(y_true), 8):
