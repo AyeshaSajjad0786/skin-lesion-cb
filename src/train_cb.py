@@ -49,11 +49,15 @@ DEFAULTS = dict(
     weight_decay=1e-4,
     warmup_epochs=1,         # linear warm-up (from 0.1x), then cosine to 1e-6
     dropout=0.3,
-    patience=5,              # early stopping on validation balanced accuracy
+    fusion="concat",         # concat | gated  (CB models only)
+    patience=5,             # early stopping on validation balanced accuracy
     amp=True,                # mixed precision for TRAINING only (GPU only)
     pretrained=True,         # ImageNet weights (IMAGENET1K_V2), same as baseline
     num_workers=2,
     limit=None,              # use only N random images per split (smoke test)
+    train_frac=None,         # stratified fraction of train.csv (nano mode sets 0.1)
+    val_frac=None,           # stratified fraction of val.csv (nano mode sets 0.3)
+    nano=False,              # quick experiment: subsets, validation only, NO test set
     out_dir="runs",
 )
 
@@ -78,12 +82,26 @@ def load_class_weights():
     return torch.tensor(data["weights"], dtype=torch.float32)
 
 
+def nano_csv(split, frac):
+    """Stratified subset of a split CSV (fixed seed 42, so the rows are the same for
+    everyone). Saved in splits_nano/ so A and B can train on exactly the same rows."""
+    out_dir = SPLIT_DIR + "_nano"
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{split}_{int(round(frac * 100))}pct.csv")
+    if not os.path.exists(path):
+        df = pd.read_csv(os.path.join(SPLIT_DIR, f"{split}.csv"))
+        parts = [g.sample(min(len(g), max(5, int(round(len(g) * frac)))), random_state=42)
+                 for _, g in df.groupby("label")]
+        pd.concat(parts).sort_index().to_csv(path, index=False)
+    return path
+
+
 def build_model(cfg):
-    m, dp = cfg["model"], cfg["dropout"]
+    m, dp, fu = cfg["model"], cfg["dropout"], cfg["fusion"]
     if m == "cb1":
-        return build_cb1(pretrained=cfg["pretrained"], dropout=dp), ("rgb", "lbp")
+        return build_cb1(pretrained=cfg["pretrained"], dropout=dp, fusion=fu), ("rgb", "lbp")
     if m == "cb_all":
-        return build_cb_all(pretrained=cfg["pretrained"], dropout=dp), ("rgb", "lbp", "wavelet")
+        return build_cb_all(pretrained=cfg["pretrained"], dropout=dp, fusion=fu), ("rgb", "lbp", "wavelet")
     if m == "lbp_only":
         return TextureClassifier("lbp", dropout=dp), ("lbp",)
     if m == "wavelet_only":
@@ -128,7 +146,10 @@ def run(cfg, seed):
     set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = bool(cfg["amp"]) and device.type == "cuda"
-    run_name = f"{RUN_TAG[cfg['model']]}_seed{seed}"
+    is_cb = cfg["model"] in ("cb1", "cb_all")
+    gated_tag = "_gated" if (is_cb and cfg["fusion"] == "gated") else ""
+    nano_tag = "_nano" if cfg["nano"] else ""
+    run_name = f"{RUN_TAG[cfg['model']]}{gated_tag}{nano_tag}_seed{seed}"   # e.g. cb1_lbp_gated_nano_seed42
     out = os.path.join(cfg["out_dir"], run_name)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "config.json"), "w") as f:
@@ -139,16 +160,20 @@ def run(cfg, seed):
     total_params, _ = count_params(model)
 
     def ds(split, train):
-        return JointTextureDataset(os.path.join(SPLIT_DIR, f"{split}.csv"),
-                                   channels=channels, train=train, limit=cfg["limit"])
-    train_ds, val_ds, test_ds = ds("train", True), ds("val", False), ds("test", False)
+        frac = {"train": cfg["train_frac"], "val": cfg["val_frac"]}.get(split)
+        path = nano_csv(split, frac) if frac else os.path.join(SPLIT_DIR, f"{split}.csv")
+        return JointTextureDataset(path, channels=channels, train=train,
+                                   limit=None if frac else cfg["limit"])
+    train_ds, val_ds = ds("train", True), ds("val", False)
+    test_ds = None if cfg["nano"] else ds("test", False)   # nano mode never touches test
     bs, nw = cfg["batch_size"], cfg["num_workers"]
     gen = torch.Generator().manual_seed(seed)
     train_loader = DataLoader(train_ds, batch_size=bs, shuffle=True, num_workers=nw,
                               pin_memory=device.type == "cuda", drop_last=len(train_ds) > bs,
                               generator=gen)
     val_loader = DataLoader(val_ds, batch_size=bs, shuffle=False, num_workers=nw)
-    test_loader = DataLoader(test_ds, batch_size=bs, shuffle=False, num_workers=nw)
+    test_loader = (None if test_ds is None else
+                   DataLoader(test_ds, batch_size=bs, shuffle=False, num_workers=nw))
 
     loss_fn = nn.CrossEntropyLoss(weight=load_class_weights().to(device))
     optimizer = make_optimizer(model, cfg)
@@ -216,6 +241,19 @@ def run(cfg, seed):
     train_seconds = time.time() - t_start
     peak_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else None
 
+    if cfg["nano"]:
+        # Nano mode: validation only. Not for the report; the test set is never loaded.
+        summary = {"run": run_name, "seed": seed, "nano": True,
+                   "train_images": len(train_ds), "val_images": len(val_ds),
+                   "best_epoch": best_epoch, "best_val_balanced_accuracy": best_ba,
+                   "val_balanced_accuracy_by_epoch": [r["val_balanced_accuracy"] for r in log],
+                   "train_seconds": train_seconds, "peak_gpu_memory_GB": peak_gb}
+        with open(os.path.join(out, "metrics.json"), "w") as f:
+            json.dump(summary, f, indent=2)
+        print(f"[{run_name}] NANO DONE best_epoch={best_epoch} val_BA={best_ba:.4f} "
+              f"({len(train_ds)} train / {len(val_ds)} val images, test set not used)")
+        return summary
+
     # ---- test set: evaluated ONCE, with the best-validation checkpoint (fp32) ----
     model.load_state_dict(torch.load(ckpt_path, map_location=device))
     test_probs, test_y, _ = predict(model, test_loader, loss_fn, device)
@@ -262,14 +300,27 @@ def parse_args():
     ap.add_argument("--weight_decay", type=float, default=d["weight_decay"])
     ap.add_argument("--warmup_epochs", type=int, default=d["warmup_epochs"])
     ap.add_argument("--dropout", type=float, default=d["dropout"])
+    ap.add_argument("--fusion", default=d["fusion"], choices=["concat", "gated"],
+                    help="how channels are fused (CB models only)")
     ap.add_argument("--patience", type=int, default=d["patience"])
     ap.add_argument("--num_workers", type=int, default=d["num_workers"])
     ap.add_argument("--limit", type=int, default=d["limit"], help="use N random images per split")
+    ap.add_argument("--train_frac", type=float, default=d["train_frac"],
+                    help="stratified fraction of train.csv to use")
+    ap.add_argument("--val_frac", type=float, default=d["val_frac"],
+                    help="stratified fraction of val.csv to use")
+    ap.add_argument("--nano", action="store_true",
+                    help="quick experiment: 10%% train, 30%% val, no test set, output in runs_nano/")
     ap.add_argument("--out_dir", default=d["out_dir"])
     ap.add_argument("--no_amp", action="store_true", help="turn off mixed precision")
     ap.add_argument("--no_pretrained", action="store_true", help="random ResNet init (smoke tests only)")
     a = ap.parse_args()
     cfg = vars(a)
+    if cfg["nano"]:
+        cfg["train_frac"] = cfg["train_frac"] or 0.1
+        cfg["val_frac"] = cfg["val_frac"] or 0.3
+        if cfg["out_dir"] == d["out_dir"]:
+            cfg["out_dir"] = "runs_nano"
     cfg["amp"] = not cfg.pop("no_amp")
     cfg["pretrained"] = not cfg.pop("no_pretrained")
     return cfg

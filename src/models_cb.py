@@ -3,10 +3,17 @@
 Channel 1: ResNet-50 (ImageNet) feature channel -> 2048-d
 Channel 2: LBP texture encoder                  -> 256-d
 Channel 3: Wavelet (Haar) texture encoder       -> 256-d
-Fusion: concatenate -> dropout -> one linear layer -> 8 classes, trained jointly.
+Fusion: concatenate -> [optional gate] -> dropout -> one linear layer -> 8 classes,
+        trained jointly.
 
 CB-1   = ResNet-50 + LBP            (2304-d)
 CB-All = ResNet-50 + LBP + wavelet  (2560-d)
+
+fusion="concat" : plain concatenation (the original CB model).
+fusion="gated"  : concatenation followed by a learned channel gate. The gate looks
+                  at ALL channels of the image at once and outputs a 0-1 weight per
+                  feature, so useless or noisy features (e.g. texture reacting to
+                  hair) can be turned down before the classifier sees them.
 
 Models take keyword inputs that match the keys returned by JointTextureDataset:
     logits = model(**inputs)       # inputs = {"rgb": ..., "lbp": ..., "wavelet": ...}
@@ -37,6 +44,34 @@ class TextureEncoder(nn.Module):
         return self.pool(self.features(x)).flatten(1)
 
 
+class GatedFusion(nn.Module):
+    """Squeeze-and-excitation style gate on the concatenated feature vector.
+
+    gate = sigmoid(W2 * relu(W1 * x)),  output = x * gate
+
+    - The gate is computed per image from all channels together, so it can decide
+      how much to trust each channel for THIS image.
+    - W2 starts at zero and its bias at +2, so every gate starts near 0.88 and the
+      model begins close to plain concatenation; training then learns what to
+      turn down.
+    - last_gate keeps the most recent gate values (detached) for analysis.
+    """
+
+    def __init__(self, dim, reduction=16, gate_bias=2.0):
+        super().__init__()
+        hidden = max(dim // reduction, 16)
+        self.fc1 = nn.Linear(dim, hidden)
+        self.fc2 = nn.Linear(hidden, dim)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.constant_(self.fc2.bias, gate_bias)
+        self.last_gate = None
+
+    def forward(self, x):
+        gate = torch.sigmoid(self.fc2(torch.relu(self.fc1(x))))
+        self.last_gate = gate.detach()
+        return x * gate
+
+
 def make_resnet_backbone(pretrained=True):
     """ResNet-50 up to global average pooling (2048-d)."""
     weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
@@ -47,13 +82,16 @@ def make_resnet_backbone(pretrained=True):
 
 class CBCNN(nn.Module):
     def __init__(self, use_lbp=True, use_wavelet=False, dropout=0.3,
-                 pretrained=True, num_classes=NUM_CLASSES):
+                 pretrained=True, num_classes=NUM_CLASSES, fusion="concat"):
         super().__init__()
+        assert fusion in ("concat", "gated"), fusion
+        self.fusion = fusion
         self.backbone = make_resnet_backbone(pretrained)          # Channel 1
         self.lbp_enc = TextureEncoder(1) if use_lbp else None      # Channel 2
         self.wav_enc = TextureEncoder(3) if use_wavelet else None  # Channel 3
         feat_dim = 2048 + 256 * (int(use_lbp) + int(use_wavelet))
         self.feat_dim = feat_dim
+        self.gate = GatedFusion(feat_dim) if fusion == "gated" else None
         self.dropout = nn.Dropout(dropout)
         self.fc = nn.Linear(feat_dim, num_classes)
 
@@ -63,7 +101,27 @@ class CBCNN(nn.Module):
             feats.append(self.lbp_enc(lbp))
         if self.wav_enc is not None:
             feats.append(self.wav_enc(wavelet))
-        return self.fc(self.dropout(torch.cat(feats, dim=1)))
+        x = torch.cat(feats, dim=1)
+        if self.gate is not None:
+            x = self.gate(x)
+        return self.fc(self.dropout(x))
+
+    def branch_gate_means(self):
+        """Mean gate value per channel from the last forward pass (gated fusion
+        only), e.g. {'resnet': 0.91, 'lbp': 0.62}. Returns None otherwise."""
+        if self.gate is None or self.gate.last_gate is None:
+            return None
+        g = self.gate.last_gate.float().mean(0)
+        names, dims = ["resnet"], [2048]
+        if self.lbp_enc is not None:
+            names.append("lbp"); dims.append(256)
+        if self.wav_enc is not None:
+            names.append("wavelet"); dims.append(256)
+        out, i = {}, 0
+        for n, d in zip(names, dims):
+            out[n] = float(g[i:i + d].mean())
+            i += d
+        return out
 
 
 class TextureClassifier(nn.Module):
@@ -90,7 +148,8 @@ def build_cb_all(**kw):
 
 
 def param_groups(model, lr_backbone=1e-4, lr_new=1e-3, weight_decay=1e-4):
-    """Two learning rates: small for pretrained ResNet, larger for new layers.
+    """Two learning rates: small for pretrained ResNet, larger for new layers
+    (texture encoders, gate, fusion layer).
     Use with torch.optim.AdamW(param_groups(model), ...)."""
     backbone_params = list(model.backbone.parameters())
     backbone_ids = {id(p) for p in backbone_params}
@@ -112,11 +171,13 @@ if __name__ == "__main__":
     rgb = torch.randn(2, 3, 224, 224)
     lbp = torch.rand(2, 1, 224, 224)
     wav = torch.rand(2, 3, 112, 112) * 2 - 1
-    for name, model in [("CB-1", build_cb1(pretrained=False)),
-                        ("CB-All", build_cb_all(pretrained=False))]:
-        out = model(rgb=rgb, lbp=lbp, wavelet=wav)
-        total, _ = count_params(model)
-        print(f"{name}: feat_dim={model.feat_dim}, logits={tuple(out.shape)}, params={total/1e6:.2f}M")
+    for fusion in ("concat", "gated"):
+        for name, model in [("CB-1", build_cb1(pretrained=False, fusion=fusion)),
+                            ("CB-All", build_cb_all(pretrained=False, fusion=fusion))]:
+            out = model(rgb=rgb, lbp=lbp, wavelet=wav)
+            total, _ = count_params(model)
+            print(f"{name} [{fusion}]: feat_dim={model.feat_dim}, logits={tuple(out.shape)}, "
+                  f"params={total/1e6:.2f}M, gates={model.branch_gate_means()}")
     for ch in ("lbp", "wavelet"):
         m = TextureClassifier(ch)
         out = m(lbp=lbp, wavelet=wav)
