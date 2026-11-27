@@ -174,53 +174,146 @@ import torchvision.transforms.functional as TF  # noqa: E402
 from torch.utils.data import Dataset  # noqa: E402
 
 
-class JointAugment:
-    """Flips + rotation applied identically to every map in the sample;
-    colour jitter on 'rgb' only. Input: dict of float tensors (C, H, W)."""
 
-    def __init__(self, jitter=(0.1, 0.1, 0.1, 0.02)):
+class JointAugment:
+    """
+    Apply identical geometric transformations to RGB and LBP.
+    Recompute Haar wavelet features from geometrically transformed RGB.
+
+    Color jitter is applied to RGB only, after wavelet computation.
+    """
+
+    def __init__(
+        self,
+        jitter=(0.1, 0.1, 0.1, 0.02),
+        recompute_wavelet=False,
+        return_rgb=True
+    ):
         self.jitter = T.ColorJitter(*jitter)
+        self.recompute_wavelet = recompute_wavelet
+        self.return_rgb = return_rgb
 
     def __call__(self, sample):
         do_h = random.random() < 0.5
         do_v = random.random() < 0.5
         angle = random.uniform(0.0, 360.0)
+
         out = {}
+
+        # Apply the SAME geometric transformation to RGB and LBP.
         for key, x in sample.items():
+
+            if key == "rgb":
+                interp = T.InterpolationMode.BILINEAR
+            else:
+                interp = T.InterpolationMode.NEAREST
+
             if do_h:
                 x = TF.hflip(x)
+
             if do_v:
                 x = TF.vflip(x)
-            interp = T.InterpolationMode.NEAREST if key == "lbp" else T.InterpolationMode.BILINEAR
-            x = TF.rotate(x, angle, interpolation=interp)  # same angle for all maps
+
+            x = TF.rotate(
+                x,
+                angle,
+                interpolation=interp
+            )
+
             out[key] = x
+
+        # Recompute wavelet features from transformed RGB.
+        if self.recompute_wavelet:
+
+            if "rgb" not in out:
+                raise ValueError(
+                    "RGB is required to recompute wavelet features."
+                )
+
+            rgb_np = (
+                out["rgb"]
+                .clamp(0, 1)
+                .permute(1, 2, 0)
+                .numpy() * 255
+            ).round().astype(np.uint8)
+
+            wav = compute_wavelet(rgb_np)
+
+            # Match the precision and range of the saved uint8 maps.
+            wav = wavelet_from_uint8(wavelet_to_uint8(wav))
+
+            out["wavelet"] = torch.from_numpy(wav.copy()).float()
+
+        # Color jitter must NOT affect the wavelet calculation.
         if "rgb" in out:
             out["rgb"] = self.jitter(out["rgb"])
+
+        # For wavelet-only models, RGB is needed internally
+        # but should not be passed to the model.
+        if not self.return_rgb:
+            out.pop("rgb", None)
+
         return out
 
 
+
+
 class JointTextureDataset(Dataset):
-    """Reads a split CSV (image, label, ...) and returns (inputs, label).
+    """
+    Returns the requested model inputs.
 
-    inputs is a dict containing only the requested channels, with keys matching
-    the model forward() arguments:
-        "rgb"      (3, 224, 224)  ImageNet-normalised
-        "lbp"      (1, 224, 224)  0-1
-        "wavelet"  (3, 112, 112)  -1..1
-    Usage: logits = model(**inputs)
+    During training:
+      - RGB is loaded whenever needed.
+      - LBP uses its existing precomputed map.
+      - Wavelet is recomputed from augmented RGB.
 
-    train=True turns on augmentation (never use it for val/test).
+    During validation/testing:
+      - Existing precomputed LBP and wavelet maps are loaded.
+      - No augmentation is applied.
     """
 
-    def __init__(self, csv_path, channels=("rgb", "lbp"), train=False, limit=None):
+    def __init__(
+        self,
+        csv_path,
+        channels=("rgb", "lbp"),
+        train=False,
+        limit=None
+    ):
         df = pd.read_csv(csv_path)
+
         if limit:
             df = df.sample(min(limit, len(df)), random_state=0)
+
         self.names = df["image"].tolist()
         self.labels = df["label"].astype(int).tolist()
+
         self.channels = tuple(channels)
-        self.aug = JointAugment() if train else None
-        self.normalize = T.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+        self.train = train
+
+        self.want_rgb = "rgb" in self.channels
+
+        # RGB is also needed internally to recompute wavelets.
+        self.need_rgb = (
+            self.want_rgb or
+            (train and "wavelet" in self.channels)
+        )
+
+        self.recompute_wavelet = (
+            train and "wavelet" in self.channels
+        )
+
+        self.aug = (
+            JointAugment(
+                recompute_wavelet=self.recompute_wavelet,
+                return_rgb=self.want_rgb
+            )
+            if train else None
+        )
+
+        self.normalize = T.Normalize(
+            IMAGENET_MEAN,
+            IMAGENET_STD
+        )
 
     def __len__(self):
         return len(self.names)
@@ -228,29 +321,48 @@ class JointTextureDataset(Dataset):
     def __getitem__(self, i):
         name = self.names[i]
         sample = {}
-        if "rgb" in self.channels:
+
+        # Load RGB if requested or needed for wavelet recomputation.
+        if self.need_rgb:
             rgb = _load_rgb(name)
-            sample["rgb"] = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+
+            sample["rgb"] = (
+                torch.from_numpy(rgb.copy())
+                .permute(2, 0, 1)
+                .float() / 255.0
+            )
+
+        # Use the existing precomputed LBP map.
         if "lbp" in self.channels:
-            lbp = lbp_from_uint8(np.load(os.path.join(LBP_DIR, f"{name}.npy")))
-            sample["lbp"] = torch.from_numpy(lbp).unsqueeze(0)
-        if "wavelet" in self.channels:
-            wav = wavelet_from_uint8(np.load(os.path.join(WAV_DIR, f"{name}.npy")))
-            sample["wavelet"] = torch.from_numpy(wav)
+            lbp = lbp_from_uint8(
+                np.load(
+                    os.path.join(LBP_DIR, f"{name}.npy")
+                )
+            )
+
+            sample["lbp"] = torch.from_numpy(
+                lbp.copy()
+            ).unsqueeze(0)
+
+        # Validation/testing use the existing wavelet maps.
+        # Training recomputes them inside JointAugment.
+        if "wavelet" in self.channels and not self.recompute_wavelet:
+            wav = wavelet_from_uint8(
+                np.load(
+                    os.path.join(WAV_DIR, f"{name}.npy")
+                )
+            )
+
+            sample["wavelet"] = torch.from_numpy(
+                wav.copy()
+            )
+
+        # Augmentation and on-the-fly wavelet recomputation.
         if self.aug is not None:
             sample = self.aug(sample)
+
+        # Normalize RGB only.
         if "rgb" in sample:
             sample["rgb"] = self.normalize(sample["rgb"])
+
         return sample, self.labels[i]
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=None, help="only process N random images")
-    ap.add_argument("--overwrite", action="store_true")
-    ap.add_argument("--figure", action="store_true", help="make the example figure")
-    args = ap.parse_args()
-    if args.figure:
-        make_figure()
-    else:
-        precompute(limit=args.limit, overwrite=args.overwrite)
