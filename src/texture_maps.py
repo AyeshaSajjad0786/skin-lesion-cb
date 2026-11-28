@@ -366,3 +366,16 @@ class JointTextureDataset(Dataset):
             sample["rgb"] = self.normalize(sample["rgb"])
 
         return sample, self.labels[i]
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--figure", action="store_true")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--overwrite", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.figure:
+        make_figure()
+    else:
+        precompute(limit=args.limit, overwrite=args.overwrite)
