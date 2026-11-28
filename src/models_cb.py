@@ -22,9 +22,19 @@ import torch
 import torch.nn as nn
 from torchvision.models import ResNet50_Weights, resnet50
 
-from config import NUM_CLASSES
+from config import NUM_CLASSES, LBP_P
 
+class LBPOneHot(nn.Module):
+    """Stored LBP map is code/(P+1) in 0..1. Recover the code (0..9) and one-hot it -> 10 channels."""
+    def __init__(self):
+        super().__init__()
+        self.n_codes = LBP_P + 2          # 10 for P=8
+        self.scale = LBP_P + 1            # 9
 
+    def forward(self, x):
+        code = torch.round(x.float() * self.scale).long().clamp_(0, self.n_codes - 1).squeeze(1)
+        return nn.functional.one_hot(code, self.n_codes).permute(0, 3, 1, 2).contiguous().float()
+    
 class TextureEncoder(nn.Module):
     """4 x (Conv3x3-BN-ReLU-MaxPool) with 32/64/128/256 filters, then global
     average pooling -> 256-d vector. About 0.39M parameters for 1 input channel."""
@@ -82,12 +92,13 @@ def make_resnet_backbone(pretrained=True):
 
 class CBCNN(nn.Module):
     def __init__(self, use_lbp=True, use_wavelet=False, dropout=0.3,
-                 pretrained=True, num_classes=NUM_CLASSES, fusion="concat"):
+                 pretrained=True, num_classes=NUM_CLASSES, fusion="concat",lbp_onehot=False):
         super().__init__()
         assert fusion in ("concat", "gated"), fusion
         self.fusion = fusion
         self.backbone = make_resnet_backbone(pretrained)          # Channel 1
-        self.lbp_enc = TextureEncoder(1) if use_lbp else None      # Channel 2
+        self.lbp_prep = LBPOneHot() if (use_lbp and lbp_onehot) else nn.Identity()
+        self.lbp_enc = TextureEncoder(LBP_P + 2 if lbp_onehot else 1) if use_lbp else None      # Channel 2
         self.wav_enc = TextureEncoder(3) if use_wavelet else None  # Channel 3
         feat_dim = 2048 + 256 * (int(use_lbp) + int(use_wavelet))
         self.feat_dim = feat_dim
@@ -98,7 +109,7 @@ class CBCNN(nn.Module):
     def forward(self, rgb, lbp=None, wavelet=None):
         feats = [self.backbone(rgb)]
         if self.lbp_enc is not None:
-            feats.append(self.lbp_enc(lbp))
+            feats.append(self.lbp_enc(self.lbp_prep(lbp)))
         if self.wav_enc is not None:
             feats.append(self.wav_enc(wavelet))
         x = torch.cat(feats, dim=1)
@@ -127,16 +138,18 @@ class CBCNN(nn.Module):
 class TextureClassifier(nn.Module):
     """Texture-only model for the ensemble control (E1: 'lbp', E2: 'wavelet')."""
 
-    def __init__(self, channel="lbp", dropout=0.3, num_classes=NUM_CLASSES):
+    def __init__(self, channel="lbp", dropout=0.3, num_classes=NUM_CLASSES, lbp_onehot=False):
         super().__init__()
         assert channel in ("lbp", "wavelet")
         self.channel = channel
-        self.encoder = TextureEncoder(1 if channel == "lbp" else 3)
+        onehot = lbp_onehot and channel == "lbp"
+        self.prep = LBPOneHot() if onehot else nn.Identity()
+        self.encoder = TextureEncoder((LBP_P + 2 if onehot else 1) if channel == "lbp" else 3)
         self.dropout = nn.Dropout(dropout)
         self.fc = nn.Linear(self.encoder.out_dim, num_classes)
 
     def forward(self, **inputs):
-        return self.fc(self.dropout(self.encoder(inputs[self.channel])))
+        return self.fc(self.dropout(self.encoder(self.prep(inputs[self.channel]))))
 
 
 def build_cb1(**kw):

@@ -52,7 +52,7 @@ DEFAULTS = dict(
     weight_decay=1e-4,
     warmup_epochs=1,
     dropout=0.3,
-    tex_drop=0.3,             # probability of dropping texture per sample
+    tex_drop=0.3,             
     fusion="concat",
     patience=5,
     amp=True,
@@ -63,6 +63,7 @@ DEFAULTS = dict(
     val_frac=None,
     nano=False,
     out_dir="runs",
+    lbp_onehot=False
 )
 
 RUN_TAG = {
@@ -126,13 +127,15 @@ def build_model(cfg):
     m = cfg["model"]
     dp = cfg["dropout"]
     fu = cfg["fusion"]
+    oh = cfg["lbp_onehot"]
 
     if m == "cb1":
         return (
             build_cb1(
                 pretrained=cfg["pretrained"],
                 dropout=dp,
-                fusion=fu
+                fusion=fu,
+                lbp_onehot=oh
             ),
             ("rgb", "lbp")
         )
@@ -142,16 +145,27 @@ def build_model(cfg):
             build_cb_all(
                 pretrained=cfg["pretrained"],
                 dropout=dp,
-                fusion=fu
+                fusion=fu,
+                lbp_onehot=oh
             ),
             ("rgb", "lbp", "wavelet")
         )
 
     if m == "lbp_only":
-        return TextureClassifier("lbp", dropout=dp), ("lbp",)
+        return (
+            TextureClassifier(
+                "lbp",
+                dropout=dp,
+                lbp_onehot=oh
+            ),
+            ("lbp",)
+        )
 
     if m == "wavelet_only":
-        return TextureClassifier("wavelet", dropout=dp), ("wavelet",)
+        return (
+            TextureClassifier("wavelet", dropout=dp),
+            ("wavelet",)
+        )
 
     raise ValueError(f"Unknown model: {m}")
 
@@ -264,9 +278,15 @@ def run(cfg, seed):
 
     nano_tag = "_nano" if cfg["nano"] else ""
 
+    oh_tag = (
+        "_oh"
+        if cfg["lbp_onehot"] and cfg["model"] != "wavelet_only"
+        else ""
+    )
+
     run_name = (
         f"{RUN_TAG[cfg['model']]}"
-        f"{gated_tag}{nano_tag}_seed{seed}"
+        f"{gated_tag}{oh_tag}{nano_tag}_seed{seed}"
     )
 
     out = os.path.join(cfg["out_dir"], run_name)
@@ -671,6 +691,8 @@ def parse_args():
     ap = argparse.ArgumentParser()
 
     d = DEFAULTS
+
+    ap.add_argument("--lbp_onehot", action="store_true")
 
     ap.add_argument(
         "--model",
