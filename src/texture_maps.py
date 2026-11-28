@@ -376,6 +376,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.figure:
-        make_figure()
+        make_figure(
+            n=8,
+            seed=1,
+            out_path=os.path.join(FIG_DIR, "texture_examples_8classes.png")
+        )
     else:
         precompute(limit=args.limit, overwrite=args.overwrite)
