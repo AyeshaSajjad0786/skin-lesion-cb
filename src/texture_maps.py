@@ -20,6 +20,7 @@ import argparse
 import os
 import random
 
+import cv2
 import numpy as np
 import pandas as pd
 import pywt
@@ -43,6 +44,12 @@ def _gray01(image):
     return rgb2gray(image).astype(np.float32)
 
 
+def _norm01(m):
+    """Scale non-negative filter map by 99th percentile and clip to [0, 1]."""
+    scale = max(float(np.percentile(m, 99)), 1e-6)
+    return np.clip(m / scale, 0.0, 1.0).astype(np.float32)
+
+
 def compute_lbp(image):
     """image: RGB uint8 (H, W, 3). Returns float32 (H, W) in 0-1.
 
@@ -51,6 +58,44 @@ def compute_lbp(image):
     gray = np.round(_gray01(image) * 255).astype(np.uint8)
     lbp = local_binary_pattern(gray, LBP_P, LBP_R, method="uniform")
     return (lbp / (LBP_P + 1)).astype(np.float32)
+
+
+def compute_sobel(image):
+    """image: RGB uint8 (H, W, 3). Returns float32 (H, W) gradient magnitude in 0-1."""
+    gray = _gray01(image)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return _norm01(np.hypot(gx, gy))
+
+
+def compute_laplacian(image):
+    """image: RGB uint8 (H, W, 3). Returns float32 (H, W) |Laplacian| in 0-1."""
+    gray = _gray01(image)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    lap = np.abs(cv2.Laplacian(blur, cv2.CV_32F, ksize=3))
+    return _norm01(lap)
+
+
+def compute_gabor(image):
+    """image: RGB uint8 (H, W, 3). Returns float32 (H, W) max Gabor response in 0-1."""
+    gray = _gray01(image)
+    responses = []
+    for deg in (0, 45, 90, 135):
+        theta = np.deg2rad(deg)
+        kernel = cv2.getGaborKernel(
+            (15, 15), sigma=4.0, theta=theta, lambd=8.0, gamma=0.5, psi=0.0, ktype=cv2.CV_32F
+        )
+        resp = cv2.filter2D(gray, cv2.CV_32F, kernel)
+        responses.append(np.abs(resp))
+    return _norm01(np.max(responses, axis=0))
+
+
+FILTERS = {
+    "lbp": compute_lbp,
+    "sobel": compute_sobel,
+    "laplacian": compute_laplacian,
+    "gabor": compute_gabor,
+}
 
 
 def compute_wavelet(image):
@@ -94,16 +139,23 @@ def _load_rgb(name):
     return np.array(Image.open(os.path.join(IMG_DIR, f"{name}.png")).convert("RGB"))
 
 
-def precompute(limit=None, overwrite=False):
-    """Compute and save LBP + wavelet maps for every image in the split CSVs."""
+def precompute(limit=None, overwrite=False, texture="lbp"):
+    """Compute and save texture maps (and wavelet maps when texture=='lbp')."""
+    if texture not in FILTERS:
+        raise ValueError(f"Unknown texture: {texture}")
+    compute_fn = FILTERS[texture]
+    tex_dir = os.path.join(CACHE_DIR, "texture", texture)
+    do_wavelet = (texture == "lbp")
+
     names = []
     for split in ("train", "val", "test"):
         names += pd.read_csv(os.path.join(SPLIT_DIR, f"{split}.csv"))["image"].tolist()
     names = sorted(set(names))
     if limit:
         names = random.Random(0).sample(names, min(limit, len(names)))
-    os.makedirs(LBP_DIR, exist_ok=True)
-    os.makedirs(WAV_DIR, exist_ok=True)
+    os.makedirs(tex_dir, exist_ok=True)
+    if do_wavelet:
+        os.makedirs(WAV_DIR, exist_ok=True)
     try:
         from tqdm import tqdm
         names_iter = tqdm(names)
@@ -111,19 +163,23 @@ def precompute(limit=None, overwrite=False):
         names_iter = names
     done = 0
     for name in names_iter:
-        lbp_path = os.path.join(LBP_DIR, f"{name}.npy")
-        wav_path = os.path.join(WAV_DIR, f"{name}.npy")
-        if not overwrite and os.path.exists(lbp_path) and os.path.exists(wav_path):
+        tex_path = os.path.join(tex_dir, f"{name}.npy")
+        wav_path = os.path.join(WAV_DIR, f"{name}.npy") if do_wavelet else None
+        have_tex = os.path.exists(tex_path)
+        have_wav = (not do_wavelet) or os.path.exists(wav_path)
+        if not overwrite and have_tex and have_wav:
             continue
         rgb = _load_rgb(name)
-        np.save(lbp_path, lbp_to_uint8(compute_lbp(rgb)))
-        np.save(wav_path, wavelet_to_uint8(compute_wavelet(rgb)))
+        if overwrite or not have_tex:
+            np.save(tex_path, lbp_to_uint8(compute_fn(rgb)))
+        if do_wavelet and (overwrite or not have_wav):
+            np.save(wav_path, wavelet_to_uint8(compute_wavelet(rgb)))
         done += 1
-    print(f"Computed {done} new maps ({len(names)} images considered) -> {os.path.join(CACHE_DIR, 'texture')}")
+    print(f"Computed {done} new {texture} maps ({len(names)} images considered) -> {tex_dir}")
 
 
 # --------------------------------------------------------------------------
-# Figure: original, LBP, wavelet maps
+# Figure: original, LBP, Sobel, Laplacian, Gabor maps
 # --------------------------------------------------------------------------
 def make_figure(n=4, out_path=None, seed=0):
     import matplotlib
@@ -137,22 +193,26 @@ def make_figure(n=4, out_path=None, seed=0):
     rng.shuffle(labels)
     rows = [df[df["label_name"] == lab].sample(1, random_state=seed).iloc[0] for lab in labels[:n]]
 
-    titles = ["Original", "LBP", "Wavelet H", "Wavelet V", "Wavelet D"]
+    titles = ["Original", "LBP", "Sobel", "Laplacian", "Gabor"]
+    filter_keys = ["lbp", "sobel", "laplacian", "gabor"]
     fig, axes = plt.subplots(len(rows), 5, figsize=(12, 2.5 * len(rows)))
     axes = np.atleast_2d(axes)
     for r, row in enumerate(rows):
-        rgb = _load_rgb(row["image"])
-        lbp = compute_lbp(rgb)
-        wav = compute_wavelet(rgb)
-        panels = [rgb, lbp, wav[0], wav[1], wav[2]]
+        name = row["image"]
+        rgb = _load_rgb(name)
+        panels = [rgb]
+        for fk in filter_keys:
+            cached = os.path.join(CACHE_DIR, "texture", fk, f"{name}.npy")
+            if os.path.exists(cached):
+                panels.append(lbp_from_uint8(np.load(cached)))
+            else:
+                panels.append(FILTERS[fk](rgb))
         for c, panel in enumerate(panels):
             ax = axes[r, c]
             if c == 0:
                 ax.imshow(panel)
-            elif c == 1:
-                ax.imshow(panel, cmap="gray", vmin=0, vmax=1)
             else:
-                ax.imshow(panel, cmap="gray", vmin=-1, vmax=1)
+                ax.imshow(panel, cmap="gray", vmin=0, vmax=1)
             ax.set_xticks([])
             ax.set_yticks([])
             if r == 0:
@@ -187,11 +247,13 @@ class JointAugment:
         self,
         jitter=(0.1, 0.1, 0.1, 0.02),
         recompute_wavelet=False,
-        return_rgb=True
+        return_rgb=True,
+        texture="lbp"
     ):
         self.jitter = T.ColorJitter(*jitter)
         self.recompute_wavelet = recompute_wavelet
         self.return_rgb = return_rgb
+        self.texture = texture
 
     def __call__(self, sample):
         do_h = random.random() < 0.5
@@ -200,13 +262,13 @@ class JointAugment:
 
         out = {}
 
-        # Apply the SAME geometric transformation to RGB and LBP.
+        # Apply the SAME geometric transformation to RGB and texture map.
         for key, x in sample.items():
 
-            if key == "rgb":
-                interp = T.InterpolationMode.BILINEAR
-            else:
+            if key == "lbp" and self.texture == "lbp":
                 interp = T.InterpolationMode.NEAREST
+            else:
+                interp = T.InterpolationMode.BILINEAR
 
             if do_h:
                 x = TF.hflip(x)
@@ -264,11 +326,11 @@ class JointTextureDataset(Dataset):
 
     During training:
       - RGB is loaded whenever needed.
-      - LBP uses its existing precomputed map.
+      - Texture channel ("lbp" key) loads from cache/texture/<texture>/.
       - Wavelet is recomputed from augmented RGB.
 
     During validation/testing:
-      - Existing precomputed LBP and wavelet maps are loaded.
+      - Existing precomputed texture and wavelet maps are loaded.
       - No augmentation is applied.
     """
 
@@ -277,8 +339,12 @@ class JointTextureDataset(Dataset):
         csv_path,
         channels=("rgb", "lbp"),
         train=False,
-        limit=None
+        limit=None,
+        texture="lbp"
     ):
+        if texture not in FILTERS:
+            raise ValueError(f"Unknown texture: {texture}")
+
         df = pd.read_csv(csv_path)
 
         if limit:
@@ -289,6 +355,8 @@ class JointTextureDataset(Dataset):
 
         self.channels = tuple(channels)
         self.train = train
+        self.texture = texture
+        self.tex_dir = os.path.join(CACHE_DIR, "texture", texture)
 
         self.want_rgb = "rgb" in self.channels
 
@@ -305,7 +373,8 @@ class JointTextureDataset(Dataset):
         self.aug = (
             JointAugment(
                 recompute_wavelet=self.recompute_wavelet,
-                return_rgb=self.want_rgb
+                return_rgb=self.want_rgb,
+                texture=self.texture
             )
             if train else None
         )
@@ -332,16 +401,16 @@ class JointTextureDataset(Dataset):
                 .float() / 255.0
             )
 
-        # Use the existing precomputed LBP map.
+        # Use the existing precomputed texture map (key remains "lbp").
         if "lbp" in self.channels:
-            lbp = lbp_from_uint8(
+            tex = lbp_from_uint8(
                 np.load(
-                    os.path.join(LBP_DIR, f"{name}.npy")
+                    os.path.join(self.tex_dir, f"{name}.npy")
                 )
             )
 
             sample["lbp"] = torch.from_numpy(
-                lbp.copy()
+                tex.copy()
             ).unsqueeze(0)
 
         # Validation/testing use the existing wavelet maps.
@@ -372,14 +441,15 @@ if __name__ == "__main__":
     parser.add_argument("--figure", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--texture", default="lbp", choices=list(FILTERS))
 
     args = parser.parse_args()
 
     if args.figure:
         make_figure(
-            n=8,
+            n=4,
             seed=1,
-            out_path=os.path.join(FIG_DIR, "texture_examples_8classes.png")
+            out_path=os.path.join(FIG_DIR, "texture_examples.png")
         )
     else:
-        precompute(limit=args.limit, overwrite=args.overwrite)
+        precompute(limit=args.limit, overwrite=args.overwrite, texture=args.texture)

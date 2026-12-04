@@ -67,6 +67,7 @@ DEFAULTS = dict(
     out_dir="runs",
     lbp_onehot=False,
     train_csv="train",
+    texture="lbp",
 )
 
 RUN_TAG = {
@@ -286,6 +287,11 @@ def run(cfg, seed):
     if not 0.0 <= cfg["tex_drop"] <= 1.0:
         raise ValueError("tex_drop must be between 0 and 1.")
 
+    if cfg["texture"] != "lbp" and cfg["lbp_onehot"]:
+        raise ValueError(
+            f"Continuous filter --texture {cfg['texture']} cannot be used with --lbp_onehot."
+        )
+
     set_seed(seed)
 
     device = torch.device(
@@ -310,8 +316,20 @@ def run(cfg, seed):
         else ""
     )
 
+    tex = cfg["texture"]
+    base_tag = RUN_TAG[cfg["model"]]
+    if tex != "lbp":
+        if cfg["model"] == "cb1":
+            base_tag = f"cb1_{tex}"
+        elif cfg["model"] == "cb1_attn":
+            base_tag = f"cb1_attn_{tex}"
+        elif cfg["model"] == "cb_all":
+            base_tag = f"cball_{tex}_wavelet"
+        elif cfg["model"] == "lbp_only":
+            base_tag = f"{tex}_only"
+
     run_name = (
-        f"{RUN_TAG[cfg['model']]}"
+        f"{base_tag}"
         f"{gated_tag}{oh_tag}{nano_tag}_seed{seed}"
     )
 
@@ -352,7 +370,8 @@ def run(cfg, seed):
             path,
             channels=channels,
             train=train,
-            limit=None if frac else cfg["limit"]
+            limit=None if frac else cfg["limit"],
+            texture=cfg["texture"],
         )
 
     train_ds = ds("train", True)
@@ -761,6 +780,12 @@ def parse_args():
     ap.add_argument("--num_workers", type=int, default=d["num_workers"])
     ap.add_argument("--limit", type=int, default=d["limit"])
     ap.add_argument("--train_csv", default=d["train_csv"])
+    ap.add_argument(
+        "--texture",
+        default=d["texture"],
+        choices=["lbp", "sobel", "laplacian", "gabor"],
+        help="texture filter map for texture branch",
+    )
 
     ap.add_argument(
         "--train_frac",
