@@ -29,12 +29,14 @@ from torch.utils.data import DataLoader
 from config import CLASS_NAMES, NUM_CLASSES, SPLIT_DIR
 from evaluate import evaluate
 from models_cb import (
+    CBCNN,
     TextureClassifier,
     build_cb1,
     build_cb_all,
     count_params,
     param_groups,
 )
+from models_cb_attn import build_cb1_attn
 from texture_maps import JointTextureDataset
 
 
@@ -63,11 +65,14 @@ DEFAULTS = dict(
     val_frac=None,
     nano=False,
     out_dir="runs",
-    lbp_onehot=False
+    lbp_onehot=False,
+    train_csv="train",
 )
 
 RUN_TAG = {
+    "resnet": "resnet50_rgb",
     "cb1": "cb1_lbp",
+    "cb1_attn": "cb1_attn_lbp",
     "cb_all": "cball_lbp_wavelet",
     "lbp_only": "lbp_only",
     "wavelet_only": "wavelet_only",
@@ -135,6 +140,27 @@ def build_model(cfg):
                 pretrained=cfg["pretrained"],
                 dropout=dp,
                 fusion=fu,
+                lbp_onehot=oh
+            ),
+            ("rgb", "lbp")
+        )
+
+    if m == "resnet":
+        return (
+            CBCNN(
+                use_lbp=False,
+                use_wavelet=False,
+                pretrained=cfg["pretrained"],
+                dropout=dp
+            ),
+            ("rgb",)
+        )
+
+    if m == "cb1_attn":
+        return (
+            build_cb1_attn(
+                pretrained=cfg["pretrained"],
+                dropout=dp,
                 lbp_onehot=oh
             ),
             ("rgb", "lbp")
@@ -315,11 +341,12 @@ def run(cfg, seed):
             "val": cfg["val_frac"]
         }.get(split)
 
-        path = (
-            nano_csv(split, frac)
-            if frac
-            else os.path.join(SPLIT_DIR, f"{split}.csv")
-        )
+        if frac:
+            path = nano_csv(split, frac)
+        elif split == "train":
+            path = os.path.join(SPLIT_DIR, f"{cfg['train_csv']}.csv")
+        else:
+            path = os.path.join(SPLIT_DIR, f"{split}.csv")
 
         return JointTextureDataset(
             path,
@@ -494,7 +521,8 @@ def run(cfg, seed):
             "val_macro_f1": val_f1,
             "backbone_lr": optimizer.param_groups[0]["lr"],
             "fc_lr": optimizer.param_groups[-1]["lr"],
-            "elapsed_s": time.time() - t_start
+            "elapsed_s": time.time() - t_start,
+            "attn_gamma": (model.attn.gamma.item() if hasattr(model, "attn") else None),
         }
 
         log.append(row)
@@ -732,6 +760,7 @@ def parse_args():
     ap.add_argument("--patience", type=int, default=d["patience"])
     ap.add_argument("--num_workers", type=int, default=d["num_workers"])
     ap.add_argument("--limit", type=int, default=d["limit"])
+    ap.add_argument("--train_csv", default=d["train_csv"])
 
     ap.add_argument(
         "--train_frac",
