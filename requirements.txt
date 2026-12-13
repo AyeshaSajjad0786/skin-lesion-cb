@@ -12,3 +12,4 @@ imagehash
 tqdm
 scipy
 opencv-python-headless
+timm==1.0.32

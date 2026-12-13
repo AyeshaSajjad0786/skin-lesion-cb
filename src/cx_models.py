@@ -9,6 +9,7 @@ BACKBONE = "convnextv2_tiny.fcmae_ft_in1k"   # check with timm.list_pretrained("
 ARMS = {
     "a0": (),
     "a": (("efficientnet_b0.ra_in1k", 3),),
+    "bctrl": (("efficientnet_b0.ra_in1k", 3), ("regnety_004.tv2_in1k", 3)),
 }
 
 
