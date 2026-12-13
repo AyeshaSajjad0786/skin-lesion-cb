@@ -1,6 +1,7 @@
 """Compute per-seed metrics, summary tables, confusion matrices, and paired comparisons.
 
-Reads:  <preds_dir>/{arm}_seed{seed}_{split}.csv (columns: image,group_id,label,p0..p7)
+Reads:  <runs_dir>/{arm}_{tag}_seed{seed}/{split}_predictions.csv
+        (joined on image with splits/{split}.csv to obtain group_id)
 Writes: <out_dir>/per_seed.csv, summary.csv, per_class_recall.csv,
         paired_diffs.csv, cm_<arm>.png
 """
@@ -24,11 +25,12 @@ REPO_ROOT = os.path.dirname(SRC_DIR)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from config import CLASS_NAMES, NUM_CLASSES  # noqa: E402
+from config import CLASS_NAMES, NUM_CLASSES, SPLIT_DIR  # noqa: E402
 from evaluate import evaluate  # noqa: E402
 
 MEL_IDX = CLASS_NAMES.index("MEL")
-PROB_COLS = [f"p{i}" for i in range(NUM_CLASSES)]
+PROB_COLS = [f"prob_{c}" for c in CLASS_NAMES]
+REQ_COLS = {"image", "y_true", "y_pred", "true_class", "predicted_class", *PROB_COLS}
 PAIRED_COMPARISONS = [
     ("bctrl", "b"),
     ("bctrl", "a"),
@@ -37,20 +39,46 @@ PAIRED_COMPARISONS = [
 ]
 
 
-def discover_predictions(preds_dir, split, seeds):
-    pattern = os.path.join(preds_dir, f"*_seed*_{split}.csv")
-    rx = re.compile(rf"^(.+)_seed(\d+)_{re.escape(split)}\.csv$")
+def load_group_map(split_csv):
+    if not os.path.isfile(split_csv):
+        raise FileNotFoundError(f"Split CSV not found for group_id lookup: {split_csv}")
+    sdf = pd.read_csv(split_csv)
+    if "image" not in sdf.columns or "group_id" not in sdf.columns:
+        raise ValueError(f"{split_csv} must contain 'image' and 'group_id' columns")
+    if sdf["image"].duplicated().any():
+        raise ValueError(f"{split_csv} contains duplicate image IDs")
+    return sdf.set_index("image")["group_id"]
+
+
+def discover_predictions(runs_dir, tag, split, seeds, group_map):
+    rx = re.compile(rf"^(.+)_{re.escape(tag)}_seed(\d+)$")
     found = {}
     seed_set = set(seeds)
-    for path in sorted(glob.glob(pattern)):
-        fname = os.path.basename(path)
-        m = rx.match(fname)
+    if not os.path.isdir(runs_dir):
+        return found
+    for entry in sorted(os.listdir(runs_dir)):
+        run_path = os.path.join(runs_dir, entry)
+        if not os.path.isdir(run_path):
+            continue
+        m = rx.match(entry)
         if not m:
             continue
         arm, seed = m.group(1), int(m.group(2))
         if seed not in seed_set:
             continue
-        df = pd.read_csv(path)
+        pred_path = os.path.join(run_path, f"{split}_predictions.csv")
+        if not os.path.isfile(pred_path):
+            continue
+        df = pd.read_csv(pred_path)
+        missing = REQ_COLS - set(df.columns)
+        if missing:
+            raise ValueError(f"{pred_path} is missing required columns: {sorted(missing)}")
+        df["group_id"] = df["image"].map(group_map)
+        if df["group_id"].isna().any():
+            missing_imgs = df.loc[df["group_id"].isna(), "image"].tolist()[:5]
+            raise ValueError(
+                f"{pred_path} has images missing from split CSV group_id map: {missing_imgs}"
+            )
         found.setdefault(arm, {})[seed] = df
     return found
 
@@ -125,19 +153,25 @@ def plot_confusion_matrix(cm, arm, split, out_path):
 
 def main():
     parser = argparse.ArgumentParser(description="Generate final metrics tables and paired stats.")
-    parser.add_argument("--preds_dir", default="preds")
+    parser.add_argument("--runs_dir", default="runs_cx")
+    parser.add_argument("--tag", choices=["sub", "full"], default="sub")
     parser.add_argument("--split", default="val")
     parser.add_argument("--out_dir", default="results")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    parser.add_argument("--split_csv", default=None, help="Optional override for splits/<split>.csv")
     parser.add_argument("--n_boot", type=int, default=2000)
     parser.add_argument("--boot_seed", type=int, default=42)
     args = parser.parse_args()
 
+    split_csv = args.split_csv or os.path.join(SPLIT_DIR, f"{args.split}.csv")
+    group_map = load_group_map(split_csv)
+
     os.makedirs(args.out_dir, exist_ok=True)
-    found = discover_predictions(args.preds_dir, args.split, args.seeds)
+    found = discover_predictions(args.runs_dir, args.tag, args.split, args.seeds, group_map)
     if not found:
         raise FileNotFoundError(
-            f"No matching *_{args.split}.csv files found in {args.preds_dir} for seeds {args.seeds}"
+            f"No matching *_{args.tag}_seed*/{args.split}_predictions.csv files found in "
+            f"{args.runs_dir} for seeds {args.seeds}"
         )
 
     per_seed_rows = []
@@ -148,7 +182,7 @@ def main():
         arm_cm = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
         for seed in sorted(found[arm]):
             df = found[arm][seed]
-            y_true = df["label"].to_numpy(dtype=int)
+            y_true = df["y_true"].to_numpy(dtype=int)
             y_prob = df[PROB_COLS].to_numpy(dtype=np.float64)
             y_pred = y_prob.argmax(axis=1)
 
@@ -219,8 +253,8 @@ def main():
             df_b = found[arm_b][seed].set_index("image").sort_index()
             if not df_a.index.equals(df_b.index):
                 raise ValueError(f"Image mismatch for {arm_a} vs {arm_b} on seed {seed}")
-            y = df_a["label"].to_numpy(dtype=int)
-            if not np.array_equal(y, df_b["label"].to_numpy(dtype=int)):
+            y = df_a["y_true"].to_numpy(dtype=int)
+            if not np.array_equal(y, df_b["y_true"].to_numpy(dtype=int)):
                 raise ValueError(f"Label mismatch for {arm_a} vs {arm_b} on seed {seed}")
             groups = df_a["group_id"].to_numpy()
             if not np.array_equal(groups, df_b["group_id"].to_numpy()):
