@@ -36,6 +36,9 @@ PAIRED_COMPARISONS = [
     ("bctrl", "a"),
     ("e", "b"),
     ("e", "bctrl"),
+    ("b", "n"),
+    ("e", "a0"),
+    ("bctrl", "a0"),
 ]
 
 

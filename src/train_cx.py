@@ -23,12 +23,16 @@ def class_weights():
 @torch.no_grad()
 def predict(model, loader, ce, dev):
     model.eval()
-    P, Y, tot, n = [], [], 0.0, 0
+    P, Y, tot, n, wsum = [], [], 0.0, 0, None
     for x, y in loader:
         x, y = x.to(dev), y.to(dev)
         logits, _ = model(x)
         tot += ce(logits, y).item() * len(y); n += len(y)
+        if getattr(model, "bcaf", None) is not None and model.bcaf.last_w is not None:
+            w = model.bcaf.last_w.float().sum(0)
+            wsum = w if wsum is None else wsum + w
         P.append(torch.softmax(logits, 1).cpu().numpy()); Y.append(y.cpu().numpy())
+    model.val_gate = None if wsum is None else (wsum / max(n, 1)).tolist()
     return np.concatenate(P), np.concatenate(Y), tot / max(n, 1)
 
 
@@ -46,12 +50,12 @@ def run(cfg, seed):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp = cfg["amp"] and dev.type == "cuda"
     tag = "sub" if "subset" in os.path.basename(cfg["train_csv"]) else "full"
-    name = f"{cfg['arm']}_{tag}_seed{seed}"
+    name = f"{cfg['arm']}_{tag}{cfg['tag']}_seed{seed}"
     out = os.path.join(cfg["out_dir"], name); os.makedirs(out, exist_ok=True)
     json.dump({**cfg, "seed": seed}, open(os.path.join(out, "config.json"), "w"), indent=2)
 
     model = build_model(cfg["arm"], dropout=cfg["dropout"], gamma_init=cfg["gamma_init"],
-                        stream_drop=cfg["stream_drop"]).to(dev)
+                        stream_drop=cfg["stream_drop"], gate_norm=cfg["gate_norm"]).to(dev)
     n_total = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
@@ -65,7 +69,7 @@ def run(cfg, seed):
 
     ce = nn.CrossEntropyLoss(weight=class_weights().to(dev))
     opt = torch.optim.AdamW(param_groups(model, cfg["lr_backbone"], cfg["lr_new"],
-                                         cfg["lr_gate"], cfg["weight_decay"]))
+                                         cfg["lr_gate"], cfg["weight_decay"], cfg["lr_gate_w"]))
     wu = cfg["warmup_epochs"]
     sched = torch.optim.lr_scheduler.SequentialLR(opt, [
         torch.optim.lr_scheduler.LinearLR(opt, 0.1, 1.0, total_iters=wu),
@@ -139,6 +143,9 @@ if __name__ == "__main__":
     ap.add_argument("--lr_backbone", type=float, default=1e-4)
     ap.add_argument("--lr_new", type=float, default=1e-3)
     ap.add_argument("--lr_gate", type=float, default=3e-3)
+    ap.add_argument("--lr_gate_w", type=float, default=None, help="separate LR for the gate weights (default: --lr_gate)")
+    ap.add_argument("--gate_norm", action="store_true", help="LayerNorm on the gate input (multi-stream arms only)")
+    ap.add_argument("--tag", default="", help="suffix for the run folder name, e.g. _gnorm")
     ap.add_argument("--weight_decay", type=float, default=0.05)
     ap.add_argument("--warmup_epochs", type=int, default=1)
     ap.add_argument("--dropout", type=float, default=0.3)
